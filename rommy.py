@@ -9,6 +9,8 @@ import tempfile
 import os
 import shutil
 import sys
+import io
+import contextlib
 
 sys.path.append(".")
 
@@ -17,6 +19,7 @@ from lib.romfs_explode import *
 from lib.romfs_implode import *
 from lib.rom_blocks import *
 from lib.utv_tools import *
+from lib.lzj import lzj, LZJ_VERSION
 from lib.lzss import *
 
 class PATH_TYPE(Enum):
@@ -415,6 +418,128 @@ def find_file(pattern, search_dir):
             return name
 
     return None
+
+
+def parse_wtvseg_header(data):
+    if len(data) < 32:
+        raise Exception("WTVSeg file is too short to contain a valid header")
+
+    magic = data[0:8].decode("ascii", errors="replace")
+    if not magic.startswith("WTVSegC"):
+        raise Exception("Invalid WTVSeg header")
+
+    return {
+        "magic": magic,
+        "field1": int.from_bytes(data[8:12], "big"),
+        "field2": int.from_bytes(data[12:16], "big"),
+        "field3": int.from_bytes(data[16:20], "big"),
+        "uncompressed_size": int.from_bytes(data[20:24], "big"),
+        "field5": data[24:28],
+        "field6": int.from_bytes(data[28:32], "big"),
+        "payload_size": len(data) - 32
+    }
+
+
+def format_wtvseg_header(header):
+    magic = header["magic"]
+    likely_version = "VERSION2"
+    return (
+        f"WTVSeg header:\n"
+        f"  magic: {magic}\n"
+        f"  field1: 0x{header['field1']:08x}\n"
+        f"  field2: 0x{header['field2']:08x}\n"
+        f"  field3: 0x{header['field3']:08x}\n"
+        f"  uncompressed_size: {header['uncompressed_size']}\n"
+        f"  field5: 0x{int.from_bytes(header['field5'], 'big'):08x}\n"
+        f"  field6: 0x{header['field6']:08x}\n"
+        f"  payload_size: {header['payload_size']}\n"
+        f"  likely LZJ variant: {likely_version}\n"
+    )
+
+
+def extract_wtvseg_info(in_path, silent=False):
+    if os.path.isdir(in_path):
+        files = sorted([name for name in os.listdir(in_path) if fnmatch.fnmatch(name, "*.mod")])
+        if len(files) == 0:
+            raise Exception("No .mod files found in WTVSeg folder: " + in_path)
+        for name in files:
+            source = os.path.join(in_path, name)
+            header = parse_wtvseg_header(open(source, "rb").read())
+            print(f"=== {name}")
+            print(format_wtvseg_header(header))
+        return in_path
+
+    data = open(in_path, "rb").read()
+    header = parse_wtvseg_header(data)
+    print(format_wtvseg_header(header))
+    return in_path
+
+
+def extract_wtvseg_payload(payload, silent=False, version=LZJ_VERSION.VERSION2):
+    decompressor = lzj(version)
+    if silent:
+        with io.StringIO() as fake, contextlib.redirect_stdout(fake), contextlib.redirect_stderr(fake):
+            return decompressor.Lzj_Expand(payload)
+    return decompressor.Lzj_Expand(payload)
+
+
+def extract_wtvseg_file(in_path, out_path, silent=False):
+    data = open(in_path, "rb").read()
+    header = parse_wtvseg_header(data)
+    payload = data[32:]
+
+    if len(payload) < 4:
+        raise Exception("WTVSeg payload is too small")
+
+    version = LZJ_VERSION.VERSION2
+    uncompressed = extract_wtvseg_payload(payload, silent, version)
+    expected = header["uncompressed_size"]
+
+    if not silent:
+        print(f"Decompressed '{in_path}' using WTVSeg wrapper ({header['magic']}) -> {len(uncompressed)} bytes")
+        print(f"  header.uncompressed_size={expected}, payload_size={header['payload_size']}")
+
+    if expected != len(uncompressed):
+        print(f"WARNING: decompressed size {len(uncompressed)} does not match header field {expected}")
+
+    dirname = os.path.dirname(out_path)
+    if dirname != "":
+        os.makedirs(dirname, exist_ok=True)
+    open(out_path, "wb").write(uncompressed)
+
+    return out_path
+
+
+def extract_wtvseg(in_path, out_path=None, silent=False):
+    if os.path.isdir(in_path):
+        if out_path is None:
+            out_path = in_path.rstrip("/\\") + "-wtvseg"
+
+        os.makedirs(out_path, exist_ok=True)
+
+        files = sorted([name for name in os.listdir(in_path) if fnmatch.fnmatch(name, "*.mod")])
+        if len(files) == 0:
+            raise Exception("No .mod files found in WTVSeg folder: " + in_path)
+
+        for name in files:
+            source = os.path.join(in_path, name)
+            target_name = os.path.splitext(name)[0] + ".bin"
+            target = os.path.join(out_path, target_name)
+            extract_wtvseg_file(source, target, silent)
+
+        if not silent:
+            print(f"Decompressed {len(files)} WTVSeg module(s) to '{out_path}'")
+
+        return out_path
+
+    if out_path is None:
+        out_path = in_path + ".bin"
+    elif os.path.isdir(out_path) or out_path.endswith(os.sep) or out_path.endswith("/"):
+        os.makedirs(out_path, exist_ok=True)
+        out_path = os.path.join(out_path, os.path.splitext(os.path.basename(in_path))[0] + ".bin")
+
+    return extract_wtvseg_file(in_path, out_path, silent)
+
 
 def info(in_path, no_matryoshka = False, no_autodisk = False, no_data_section = False, no_romfs = False, no_nk = False, no_nk_registry = False, is_rom_blocks = False):
     in_type = PATH_TYPE.NULL_PATH_OBJCT
@@ -1096,6 +1221,12 @@ def main():
     ap.add_argument('--no-nk-registry', action='store_true',
                     help="Don't further create or extract the UTV nk.nb registry file.")
 
+    ap.add_argument('--wtvseg', action='store_true',
+                    help="Decompress WTVSeg module file(s) (.mod) by stripping the WTVSeg wrapper and LZJ-expanding the payload.")
+
+    ap.add_argument('--wtvseg-info', action='store_true',
+                    help="Print WTVSeg wrapper header information for one or more .mod files without extracting.")
+
     ap.add_argument('--rom-blocks', '-b', action='store_true',
                     help="Specify the input or output as rom upgrade block (part/chunk) files.")
 
@@ -1151,6 +1282,17 @@ def main():
                     help="File path to build to. This program will attempt to build a packed ROM image file if a folder is passed as an input OR if the output path is a file or ends in .o, .romfs, .rom, .brom, .vwr, .bin or .img. Otherwise, an unpack is attempted into a folder.")
 
     arg = ap.parse_args()
+
+    if arg.wtvseg_info:
+        extract_wtvseg_info(arg.IN_PATH, not arg.info and arg.silent)
+        return
+
+    if arg.wtvseg:
+        out_path = arg.OUT_PATH
+        result = extract_wtvseg(arg.IN_PATH, out_path, not arg.info and arg.silent)
+        if not arg.silent:
+            print("WTVSeg extraction complete: " + result)
+        return
 
     silent = not arg.info and arg.silent 
 
